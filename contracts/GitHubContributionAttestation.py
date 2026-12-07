@@ -386,33 +386,29 @@ def _leader_error_is_agreeable(leaders_res, judge) -> bool:
     return False
 
 
-def _validate_attestation(verdict: dict, source_count: int, loaded_count: int, failed_count: int) -> dict:
-    """Check the model's attestation verdict shape; return a normalized
-    copy.
+def _validate_attestation(verdict: dict, loaded_count: int, failed_count: int) -> dict:
+    """Check the model's attestation verdict and fill in the source
+    counts from what the judge itself observed.
 
-    Raises [LLM_ERROR] on any deviation: wrong top-level type, a
-    sources_loaded / sources_failed that is not an integer or does not
-    match the counts the judge itself observed, a merged that is not a
-    boolean, a merged_at that is not a string, an author_login that is
-    not a non-empty string, or a merged_at that is non-empty while
-    merged is false (a PR that is not merged has no merge timestamp).
-    Every message is a fixed string, never built from model output, so
-    the error is identical on both consensus sides. The observed author
-    login is lowercased here, matching the stored expected login.
+    The model is only asked for the three merge facts (merged,
+    merged_at, author_login). The source counts are bookkeeping the
+    judge already knows exactly — how many fetches returned 2xx and
+    how many did not — so the model is not asked to report them: when
+    one of three sources fails to load, the model has to infer the
+    failed count from a missing excerpt, and a miscount fails the
+    round on either consensus side even though the merge facts agree.
+    Raises [LLM_ERROR] on any deviation in the three facts: a merged
+    that is not a boolean, a merged_at that is not a string, an
+    author_login that is not a non-empty string, or a merged_at that
+    is non-empty while merged is false (a PR that is not merged has
+    no merge timestamp). Every message is a fixed string, never built
+    from model output, so the error is identical on both consensus
+    sides. The observed author login is lowercased here, matching the
+    stored expected login.
     """
     if not isinstance(verdict, dict):
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict is not a JSON object")
-    sources_loaded = verdict.get("sources_loaded")
-    if not isinstance(sources_loaded, int) or isinstance(sources_loaded, bool):
-        raise gl.vm.UserError("[LLM_ERROR] attestation verdict sources_loaded is not an integer")
-    sources_failed = verdict.get("sources_failed")
-    if not isinstance(sources_failed, int) or isinstance(sources_failed, bool):
-        raise gl.vm.UserError("[LLM_ERROR] attestation verdict sources_failed is not an integer")
-    if sources_loaded + sources_failed != source_count:
-        raise gl.vm.UserError("[LLM_ERROR] attestation verdict source counts do not add up to the sources requested")
-    if sources_loaded != loaded_count or sources_failed != failed_count:
-        raise gl.vm.UserError("[LLM_ERROR] attestation verdict source counts do not match the sources that loaded")
-    if sources_loaded < MIN_SOURCES:
+    if loaded_count < MIN_SOURCES:
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict reports fewer than two loaded sources")
     merged = verdict.get("merged")
     if not isinstance(merged, bool):
@@ -430,8 +426,8 @@ def _validate_attestation(verdict: dict, source_count: int, loaded_count: int, f
     if author_login == "":
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict author_login is empty")
     return {
-        "sources_loaded": sources_loaded,
-        "sources_failed": sources_failed,
+        "sources_loaded": loaded_count,
+        "sources_failed": failed_count,
         "merged": merged,
         "merged_at": merged_at,
         "author_login": author_login,
@@ -545,11 +541,9 @@ def _judge_attestation(repo: str, pr_number: u256, sources: list) -> dict:
         "not the whole page.\n"
         "\n"
         "Return ONLY a JSON object with exactly these fields:\n"
-        '{"sources_loaded": 2, "sources_failed": 0, "merged": true, '
+        '{"merged": true, '
         '"merged_at": "2026-11-20T10:00:00Z", "author_login": "octocat"}.\n'
-        "Rules: sources_loaded is how many of the sources below loaded, "
-        "sources_failed is how many did not; the two must add up to the "
-        "number of sources listed. merged is true only when the API "
+        "Rules: merged is true only when the API "
         "endpoint says the PR is merged. merged_at is the merge "
         "timestamp from the API endpoint, or \"\" when the PR is not "
         "merged or the API endpoint shows null. author_login is the "
@@ -562,7 +556,7 @@ def _judge_attestation(repo: str, pr_number: u256, sources: list) -> dict:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception:
         raise gl.vm.UserError("[LLM_ERROR] attestation model call failed")
-    return _validate_attestation(answer, len(sources), len(loaded), int(failed))
+    return _validate_attestation(answer, len(loaded), int(failed))
 
 
 def _bounty_to_dict(bounty: Bounty) -> dict:
