@@ -56,10 +56,10 @@ def _load_fixture(name):
     return (EXAMPLES_DIR / name).read_text()
 
 
-def _attestation_answer(merged=True, merged_at=MERGED_AT, author_login=AUTHOR, loaded=2, failed=0):
+def _attestation_answer(merged=True, merged_at=MERGED_AT, author_login=AUTHOR):
+    # The model is only asked for the three merge facts; the source
+    # counts are filled in by the contract from its own fetches.
     return {
-        "sources_loaded": loaded,
-        "sources_failed": failed,
         "merged": merged,
         "merged_at": merged_at,
         "author_login": author_login,
@@ -428,7 +428,7 @@ def test_attestation_one_source_failing_still_settles():
         contract, sponsor, contributor, stranger = _deploy(vm)
         _create_bounty(contract, vm, sponsor, contributor)
         _mock_attestation(
-            vm, _attestation_answer(loaded=2, failed=1), third_status=404, third_body=""
+            vm, _attestation_answer(), third_status=404, third_body=""
         )
 
         result = _attest(vm, contract, 1, API_URL + "," + HTML_URL + "," + THIRD_URL)
@@ -439,6 +439,38 @@ def test_attestation_one_source_failing_still_settles():
         assert bounty["sources_loaded"] == 2
         assert bounty["sources_failed"] == 1
         assert bounty["sources"] == [API_URL, HTML_URL, THIRD_URL]
+
+
+def test_attestation_ignores_model_reported_source_counts():
+    # Regression test for the live Studio failure: with three sources
+    # and one failing, the model had to infer the failed count from a
+    # missing excerpt and miscounted, so the round never reached
+    # consensus. The counts now come from the contract's own fetches,
+    # so a model answer that reports wrong counts must not stop the
+    # round — the stored counts are the observed ones.
+    vm = _setup()
+    with vm.activate():
+        contract, sponsor, contributor, stranger = _deploy(vm)
+        _create_bounty(contract, vm, sponsor, contributor)
+        _mock_attestation(
+            vm,
+            {
+                "sources_loaded": 1,
+                "sources_failed": 2,
+                "merged": True,
+                "merged_at": MERGED_AT,
+                "author_login": AUTHOR,
+            },
+            third_status=404,
+            third_body="",
+        )
+
+        result = _attest(vm, contract, 1, API_URL + "," + HTML_URL + "," + THIRD_URL)
+
+        assert result["status"] == "PAID"
+        bounty = contract.get_bounty(1)
+        assert bounty["sources_loaded"] == 2
+        assert bounty["sources_failed"] == 1
 
 
 def test_attestation_fewer_than_two_sources_loading_is_external():
@@ -541,16 +573,6 @@ def test_bad_model_answers_are_llm_errors():
 
         # merged is a string, not a boolean.
         _mock_attestation(vm, {"sources_loaded": 2, "sources_failed": 0, "merged": "true", "merged_at": MERGED_AT, "author_login": AUTHOR})
-        with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1)
-
-        # Source counts do not add up to the sources requested.
-        _mock_attestation(vm, _attestation_answer(loaded=1, failed=0))
-        with vm.expect_revert("[LLM_ERROR]"):
-            _attest(vm, contract, 1)
-
-        # Source counts add up but do not match what actually loaded.
-        _mock_attestation(vm, _attestation_answer(loaded=1, failed=1))
         with vm.expect_revert("[LLM_ERROR]"):
             _attest(vm, contract, 1)
 
