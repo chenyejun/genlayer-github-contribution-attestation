@@ -105,17 +105,21 @@ none is used.
 
 The round finalizes only when `merged`, `merged_at`, and
 `author_login` match exactly between leader and validator. The model
-verdict is validated strictly: wrong types, source counts that do not
-add up to the sources requested or do not match what actually loaded,
-a non-empty `merged_at` while `merged` is false, or an empty author
-login are all model errors. GitHub logins are case-insensitive, so the
+verdict is validated strictly: wrong types, a non-empty `merged_at`
+while `merged` is false, or an empty author login are all model
+errors. The source counts are not model output at all: the contract
+fills `sources_loaded` / `sources_failed` in from its own fetches,
+so a model miscount cannot fail a round when the merge facts agree —
+with three sources and one failing, the model used to have to infer
+the failed count from a missing excerpt, and that miscount kept the
+round from reaching consensus on StudioNet. GitHub logins are case-insensitive, so the
 expected login and the observed login are both lowercased before
 comparison: `KentaroJay` and `kentarojay` are the same author.
 
 ## Files
 
 - `contracts/GitHubContributionAttestation.py` — the contract.
-- `tests/direct/test_github_contribution_attestation.py` — 32 direct-mode tests.
+- `tests/direct/test_github_contribution_attestation.py` — 33 direct-mode tests.
 - `examples/pr-merged.json` — a merged-PR API JSON fixture.
 - `examples/pr-unmerged.json` — an unmerged-PR API JSON fixture.
 - `examples/pr-page.html` — a PR HTML page excerpt showing merged state.

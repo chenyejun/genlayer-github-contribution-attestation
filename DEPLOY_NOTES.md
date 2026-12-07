@@ -1,5 +1,10 @@
 # Deploy notes — GitHubContributionAttestation
 
+> v2 (2026-12-07): the contract fills `sources_loaded` /
+> `sources_failed` in from its own source fetches instead of asking
+> the model to report them, so a round with one failing source
+> reaches consensus. The checklist below is unchanged; deploy v2.
+
 ## Constructor
 
 The constructor takes **no arguments**. Deploy with the constructor
