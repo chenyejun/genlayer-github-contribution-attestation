@@ -5,46 +5,62 @@
 A sponsor locks a reward in GEN for one merged pull request in a
 public GitHub repository. The bounty names the repo ("owner/repo"), the
 PR number, the expected PR author login, the contributor wallet to pay,
-and a deadline. Anyone can then request an attestation with 2-3 public
-source URLs: the GitHub public API endpoint for the PR and the PR's
-public HTML page as corroboration. Validator consensus reads those
-sources and settles the bounty.
+and a deadline. Anyone can then request an attestation. The sources
+are bound to the bounty: the contract itself builds the GitHub public
+API endpoint for the PR and the PR's public HTML page from the stored
+repo and PR number, in that fixed order, and the caller supplies no
+URL. Validator consensus reads those bound sources and settles the
+bounty.
 
 Why consensus: whether a PR counts as merged, and by whom, is exactly
 what a sponsor and a contributor disagree about by construction — the
 sponsor wants a reason not to pay, the contributor wants the reward
 for any PR that looks close. Neither side's word can settle it. The
-leader and each validator independently fetch the same sources and
-extract the same three facts — merged, merged_at, author_login — and
-the round only finalizes when all three match exactly. Settlement is
-then deterministic code: the reward pays out only when the PR is
-merged, has a merge timestamp, and its author is the expected login.
-Anything else records NO_PAYOUT and the funds stay locked until the
-bounty expires, when they return to the sponsor.
+leader and each validator independently fetch the same bound sources
+and extract the same three facts — merged, merged_at, author_login —
+and the round only finalizes when all three match exactly. Settlement
+is then deterministic code: the reward pays out only when the PR is
+merged by the deadline, has a merge timestamp, and its author is the
+expected login.
+
+Settlement safety:
+
+- The exact GitHub API endpoint for the bounty's PR must load
+  successfully, or the round fails closed and nothing settles — the
+  HTML page alone, or any other page, can never trigger a payout or a
+  rejection. The HTML page is corroboration only. Because the
+  contract builds both URLs itself in a fixed order, the prompt's
+  identification of the first source as the API endpoint always
+  holds; no caller ordering can contradict it.
+- An early negative reading cannot burn the bounty. Before the
+  deadline, a non-qualifying attestation only records an observation
+  and the bounty stays OPEN, so a PR that merges later still pays.
+  Settlement becomes final only in the 7-day grace window after the
+  deadline, and a merge timestamp after the deadline does not
+  qualify.
+- Once an attestation observation exists, the sponsor cannot cancel
+  the bounty out from under the contributor; cancellation is only
+  possible before the deadline and before any observation.
 
 State machine, per bounty:
 
-    OPEN -> PAID / NO_PAYOUT -> EXPIRED (NO_PAYOUT only, after deadline)
-    OPEN -> CANCELLED (sponsor only, while OPEN)
-    OPEN -> EXPIRED (anyone, after deadline)
-
-A bounty settles exactly once: a second request_attestation reverts.
-A PAID bounty can never expire or be cancelled; a NO_PAYOUT bounty
-cannot be attested again, but its locked funds do return to the
-sponsor once the deadline has passed.
+    OPEN -> PAID (qualifying merge, any time up to deadline + grace)
+    OPEN -> NO_PAYOUT (final negative reading in the grace window)
+    OPEN -> CANCELLED (sponsor only, before deadline, no observation)
+    OPEN / NO_PAYOUT -> EXPIRED (anyone, after deadline + grace)
 
 Money rules: amounts are integer GEN only (1 GEN = 10^18 atto GEN).
 create_bounty is payable and the attached value must equal the reward
 exactly, so the contract never holds unaccounted dust. The reward pays
-exactly once, to the stored contributor address, and only from that
-bounty's own locked funds. cancel_bounty and expire_bounty refund the
-full locked reward to the sponsor in one transfer.
+exactly once, to the stored contributor address fixed at creation, and
+only from that bounty's own locked funds. cancel_bounty and
+expire_bounty refund the full locked reward to the sponsor in one
+transfer.
 
 Sources: the GitHub public API is unauthenticated-public (60 requests
 per hour per IP), so checklist calls are cheap. The API endpoint is
 authoritative for the three facts; the HTML page corroborates the
-merge state. The API endpoint must be among the sources, so a round
-can never attest a different PR than the bounty names.
+merge state.
 """
 
 from dataclasses import dataclass
@@ -66,13 +82,10 @@ ERR_LLM = "[LLM_ERROR]"
 
 ONE_GEN = u256(10**18)
 
-# Bounds on the attestation sources and on the text the model reads.
-# The API JSON is small but the PR HTML page is large, so the judge
-# cuts bounded windows around the merge-state keys instead of reading
-# a page head that never reaches the merge record.
-MAX_URL_CHARS = 500
-MIN_SOURCES = 2
-MAX_SOURCES = 3
+# Bounds on the text the model reads. The API JSON is small but the PR
+# HTML page is large, so the judge cuts bounded windows around the
+# merge-state keys instead of reading a page head that never reaches
+# the merge record.
 MAX_PAGE_CHARS = 6000
 EXTRACT_WINDOW_CHARS = 1200
 EXTRACT_LEAD_CHARS = 200
@@ -84,6 +97,11 @@ MAX_EXCERPT_CHARS = 4000
 MAX_LOGIN_CHARS = 39
 MAX_REPO_CHARS = 200
 
+# After the deadline, attestation stays open for this long so a PR
+# merged just before the deadline can still be attested and paid;
+# only then does a negative reading become final and expiry open.
+SETTLEMENT_GRACE_SECONDS = 7 * 24 * 60 * 60
+
 BOUNTY_OPEN = "OPEN"
 BOUNTY_PAID = "PAID"
 BOUNTY_NO_PAYOUT = "NO_PAYOUT"
@@ -92,6 +110,7 @@ BOUNTY_EXPIRED = "EXPIRED"
 
 REASON_NOT_MERGED = "not merged"
 REASON_AUTHOR_MISMATCH = "author mismatch"
+REASON_MERGED_AFTER_DEADLINE = "merged after deadline"
 
 
 @allow_storage
@@ -118,20 +137,27 @@ class Bounty:
     # Unix seconds.
     deadline: u256
     created_at: u256
+    # Settlement time; 0 while the bounty is open or only observed.
     attested_at: u256
-    # Agreed merge facts, recorded by the settling round; 0 / "" until
-    # the bounty is attested.
+    # Latest agreed merge facts, from the most recent observation or
+    # the settling round; 0 / "" until the bounty is attested.
     observed_merged: u256
     observed_merged_at: str
     observed_author_login: str
-    # "not merged" or "author mismatch" on a NO_PAYOUT bounty, ""
-    # otherwise.
+    # Latest non-qualifying reason ("not merged", "author mismatch",
+    # or "merged after deadline"); "" when paid or never attested.
     settle_reason: str
-    # Sources the settling round checked, joined with "\n".
+    # The bound sources the latest round checked, joined with "\n":
+    # the GitHub API endpoint first, the PR HTML page second.
     sources: str
     verified_by: Address
     sources_loaded: u256
     sources_failed: u256
+    # Attestation observations recorded so far. A bounty with an
+    # observation can no longer be cancelled by the sponsor.
+    attempts: u256
+    has_observation: u256
+    last_attempt_at: u256
 
 
 def _fail(prefix: str, detail: str) -> None:
@@ -258,57 +284,65 @@ def _clean_author_login(author_login: str) -> str:
     return text.lower()
 
 
-def _clean_url(url: str) -> str:
-    """Validate one source URL: https, no whitespace, bounded.
-
-    The sources are fetched by plain GET inside consensus, so the URL
-    has to be fetchable by both sides of the round. URL syntax alone
-    never makes a source trustworthy — that is what consensus judges.
-    """
-    text = str(url).strip()
-    if len(text) == 0:
-        _fail(ERR_EXPECTED, "source URL must not be empty")
-    if len(text) > MAX_URL_CHARS:
-        _fail(ERR_EXPECTED, "source URL must be " + str(MAX_URL_CHARS) + " characters or fewer")
-    if not text.startswith("https://"):
-        _fail(ERR_EXPECTED, "source URL must start with https://")
-    if text != "".join(text.split()):
-        _fail(ERR_EXPECTED, "source URL must not contain whitespace")
-    return text
-
-
 def _api_url(repo: str, pr_number: u256) -> str:
-    """The GitHub public API endpoint for one PR."""
+    """The GitHub public API endpoint for one PR: the authoritative
+    bound source, always first."""
     return "https://api.github.com/repos/" + repo + "/pulls/" + str(int(pr_number))
 
 
 def _html_url(repo: str, pr_number: u256) -> str:
-    """The PR's public HTML page."""
+    """The PR's public HTML page: the corroborating bound source,
+    always second."""
     return "https://github.com/" + repo + "/pull/" + str(int(pr_number))
 
 
-def _parse_sources(sources: str, repo: str, pr_number: u256) -> list:
-    """Split the comma-separated sources argument and validate it.
+def _bound_sources(repo: str, pr_number: u256) -> list:
+    """The two sources bound to a bounty, in fixed order. The caller
+    never supplies a URL, so no round can attest a different PR than
+    the bounty names, and the prompt's identification of the first
+    source as the API endpoint always holds."""
+    return [_api_url(repo, pr_number), _html_url(repo, pr_number)]
 
-    2-3 distinct public https URLs, and the GitHub public API endpoint
-    for this bounty’s PR must be among them — the API is the
-    authoritative source for the merge facts, so a round can never
-    attest a different PR than the bounty names. The PR’s HTML page is
-    the usual second source; a third source may be any other public
-    page about the PR.
-    """
-    parsed = [part.strip() for part in str(sources).split(",")]
-    parsed = [part for part in parsed if part != ""]
-    if len(parsed) < MIN_SOURCES:
-        _fail(ERR_EXPECTED, "at least " + str(MIN_SOURCES) + " source URLs are required")
-    if len(parsed) > MAX_SOURCES:
-        _fail(ERR_EXPECTED, "at most " + str(MAX_SOURCES) + " source URLs, got " + str(len(parsed)))
-    cleaned = [_clean_url(url) for url in parsed]
-    if len(set(cleaned)) != len(cleaned):
-        _fail(ERR_EXPECTED, "source URLs must be distinct")
-    if _api_url(repo, pr_number) not in cleaned:
-        _fail(ERR_EXPECTED, "sources must include the GitHub API endpoint for this PR: " + _api_url(repo, pr_number))
-    return cleaned
+
+def _parse_iso8601_z(text: str) -> int:
+    """Parse a GitHub API timestamp ("2026-11-20T10:00:00Z") to unix
+    seconds in deterministic integer arithmetic. Returns -1 when the
+    text is not exactly that shape, so a malformed merge timestamp is
+    rejected instead of guessed at."""
+    if len(text) != 20:
+        return -1
+    if (
+        text[4] != "-"
+        or text[7] != "-"
+        or text[10] != "T"
+        or text[13] != ":"
+        or text[16] != ":"
+        or text[19] != "Z"
+    ):
+        return -1
+    digits = text[0:4] + text[5:7] + text[8:10] + text[11:13] + text[14:16] + text[17:19]
+    for ch in digits:
+        if ch < "0" or ch > "9":
+            return -1
+    year = int(text[0:4])
+    month = int(text[5:7])
+    day = int(text[8:10])
+    hour = int(text[11:13])
+    minute = int(text[14:16])
+    second = int(text[17:19])
+    if month < 1 or month > 12 or day < 1 or day > 31:
+        return -1
+    if hour > 23 or minute > 59 or second > 60:
+        return -1
+    # Days since 1970-01-01, proleptic Gregorian calendar.
+    y = year - (1 if month <= 2 else 0)
+    era = (y if y >= 0 else y - 399) // 400
+    yoe = y - era * 400
+    mp = (month + 9) % 12
+    doy = (153 * mp + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    days = era * 146097 + doe - 719468
+    return days * 86400 + hour * 3600 + minute * 60 + second
 
 
 def _extract_relevant(text: str) -> str:
@@ -392,24 +426,24 @@ def _validate_attestation(verdict: dict, loaded_count: int, failed_count: int) -
 
     The model is only asked for the three merge facts (merged,
     merged_at, author_login). The source counts are bookkeeping the
-    judge already knows exactly — how many fetches returned 2xx and
-    how many did not — so the model is not asked to report them: when
-    one of three sources fails to load, the model has to infer the
-    failed count from a missing excerpt, and a miscount fails the
-    round on either consensus side even though the merge facts agree.
-    Raises [LLM_ERROR] on any deviation in the three facts: a merged
-    that is not a boolean, a merged_at that is not a string, an
-    author_login that is not a non-empty string, or a merged_at that
-    is non-empty while merged is false (a PR that is not merged has
-    no merge timestamp). Every message is a fixed string, never built
-    from model output, so the error is identical on both consensus
-    sides. The observed author login is lowercased here, matching the
-    stored expected login.
+    judge already knows exactly — which bound sources loaded and which
+    did not — so the model is not asked to report them: when the HTML
+    page fails to load, the model would have to infer the failed count
+    from a missing excerpt, and a miscount would fail the round on
+    either consensus side even though the merge facts agree. The API
+    endpoint has already loaded by the time this runs (the judge fails
+    closed before asking the model otherwise), so api_loaded is true
+    by construction. Raises [LLM_ERROR] on any deviation in the three
+    facts: a merged that is not a boolean, a merged_at that is not a
+    string or not a well-formed GitHub timestamp, an author_login that
+    is not a non-empty string, or a merged_at that is non-empty while
+    merged is false (a PR that is not merged has no merge timestamp).
+    Every message is a fixed string, never built from model output, so
+    the error is identical on both consensus sides. The observed author
+    login is lowercased here, matching the stored expected login.
     """
     if not isinstance(verdict, dict):
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict is not a JSON object")
-    if loaded_count < MIN_SOURCES:
-        raise gl.vm.UserError("[LLM_ERROR] attestation verdict reports fewer than two loaded sources")
     merged = verdict.get("merged")
     if not isinstance(merged, bool):
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict merged is not a boolean")
@@ -419,6 +453,8 @@ def _validate_attestation(verdict: dict, loaded_count: int, failed_count: int) -
     merged_at = merged_at.strip()
     if not merged and merged_at != "":
         raise gl.vm.UserError("[LLM_ERROR] an unmerged PR must have an empty merged_at")
+    if merged_at != "" and _parse_iso8601_z(merged_at) < 0:
+        raise gl.vm.UserError("[LLM_ERROR] attestation verdict merged_at is not a GitHub timestamp")
     author_login = verdict.get("author_login")
     if not isinstance(author_login, str):
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict author_login is not a string")
@@ -426,6 +462,7 @@ def _validate_attestation(verdict: dict, loaded_count: int, failed_count: int) -
     if author_login == "":
         raise gl.vm.UserError("[LLM_ERROR] attestation verdict author_login is empty")
     return {
+        "api_loaded": True,
         "sources_loaded": loaded_count,
         "sources_failed": failed_count,
         "merged": merged,
@@ -434,17 +471,20 @@ def _validate_attestation(verdict: dict, loaded_count: int, failed_count: int) -
     }
 
 
-def _verify_attestation_result(result: dict, requested_sources: list) -> bool:
+def _verify_attestation_result(result: dict, bound_sources: list) -> bool:
     """Verify a complete attestation result before anyone trusts it.
 
-    The result a consensus round stores must stand on its own: the
-    merged flag is a boolean, the merge timestamp is a string (empty
-    when the PR is not merged), the author login is a non-empty string,
-    and the loaded/failed counts add up to the sources that were
-    requested with at least two loaded. A leader whose numbers do not
-    check out is not agreed with.
+    The result a consensus round stores must stand on its own: the API
+    endpoint loaded, the merged flag is a boolean, the merge timestamp
+    is a string (empty when the PR is not merged, a well-formed GitHub
+    timestamp otherwise), the author login is a non-empty string, and
+    the loaded/failed counts add up to the two bound sources with at
+    least the API endpoint loaded. A leader whose numbers do not check
+    out is not agreed with.
     """
     if not isinstance(result, dict):
+        return False
+    if result.get("api_loaded") is not True:
         return False
     merged = result.get("merged")
     if not isinstance(merged, bool):
@@ -453,6 +493,8 @@ def _verify_attestation_result(result: dict, requested_sources: list) -> bool:
     if not isinstance(merged_at, str):
         return False
     if not merged and merged_at != "":
+        return False
+    if merged_at != "" and _parse_iso8601_z(merged_at) < 0:
         return False
     author_login = result.get("author_login")
     if not isinstance(author_login, str) or author_login.strip() == "":
@@ -466,11 +508,38 @@ def _verify_attestation_result(result: dict, requested_sources: list) -> bool:
         or isinstance(failed, bool)
     ):
         return False
-    if loaded < MIN_SOURCES:
+    if loaded < 1:
         return False
-    if loaded + failed != len(requested_sources):
+    if loaded + failed != len(bound_sources):
         return False
     return True
+
+
+def _fetch(url: str):
+    """Fetch one bound source. Returns (outcome, text): outcome is
+    "loaded", "transient", or "failed". Any 2xx with a non-empty body
+    counts as loaded; a fetch exception, 403 (GitHub rate limit), 429,
+    or 5xx is transient; any other non-2xx or an empty body is failed.
+    """
+    try:
+        resp = gl.nondet.web.get(url)
+    except Exception:
+        return "transient", ""
+    status = resp.status
+    if 200 <= status < 300:
+        raw = resp.body
+        if raw is None:
+            text = ""
+        elif isinstance(raw, bytes):
+            text = raw.decode("utf-8", "ignore")
+        else:
+            text = str(raw)
+        if len(text) == 0:
+            return "failed", ""
+        return "loaded", text
+    if status == 403 or status == 429 or status >= 500:
+        return "transient", ""
+    return "failed", ""
 
 
 # --------------------------------------------------------------------------
@@ -478,51 +547,31 @@ def _verify_attestation_result(result: dict, requested_sources: list) -> bool:
 # storage, and is shared by leader and validators, so both sides run
 # the same code).
 # --------------------------------------------------------------------------
-def _judge_attestation(repo: str, pr_number: u256, sources: list) -> dict:
-    """Fetch the sources, ask the model for the PR's merge facts, and
-    validate them. Raises a prefixed gl.vm.UserError on failure.
+def _judge_attestation(repo: str, pr_number: u256) -> dict:
+    """Fetch the bound sources, ask the model for the PR's merge facts,
+    and validate them. Raises a prefixed gl.vm.UserError on failure.
 
-    Fetching is per-source and forgiving: any 2xx status counts as
-    loaded, a 429 or 5xx marks the source failed-transient, any other
-    non-2xx or an empty body marks it failed. A round needs at least
-    two loaded sources; when fewer load, the failure is [TRANSIENT] if
-    any source failed transiently, [EXTERNAL] otherwise. One failed
-    source does not stop a round when two still load.
+    The exact GitHub API endpoint for the PR must load successfully:
+    if it does not, the round fails closed — [TRANSIENT] when the API
+    is temporarily unavailable (including rate limiting), [EXTERNAL]
+    otherwise — and nothing settles, whatever the HTML page says. The
+    PR's HTML page is fetched as corroboration and its loaded/failed
+    state is recorded, but it never blocks or decides settlement.
     """
-    loaded = []
-    failed = u256(0)
-    failed_transient = False
-    excerpts = []
-    for url in sources:
-        try:
-            resp = gl.nondet.web.get(url)
-        except Exception:
-            failed = failed + u256(1)
-            failed_transient = True
-            continue
-        status = resp.status
-        if 200 <= status < 300:
-            raw = resp.body
-            if raw is None:
-                text = ""
-            elif isinstance(raw, bytes):
-                text = raw.decode("utf-8", "ignore")
-            else:
-                text = str(raw)
-            if len(text) == 0:
-                failed = failed + u256(1)
-                continue
-            loaded.append(url)
-            excerpts.append({"source": url, "excerpt": _extract_relevant(text)})
-        elif status == 429 or status >= 500:
-            failed = failed + u256(1)
-            failed_transient = True
-        else:
-            failed = failed + u256(1)
-    if len(loaded) < MIN_SOURCES:
-        if failed_transient:
-            _fail(ERR_TRANSIENT, "fewer than two sources loaded and a source is temporarily unavailable")
-        _fail(ERR_EXTERNAL, "fewer than two sources loaded")
+    sources = _bound_sources(repo, pr_number)
+    api_outcome, api_text = _fetch(sources[0])
+    if api_outcome == "transient":
+        _fail(ERR_TRANSIENT, "GitHub API endpoint is temporarily unavailable")
+    if api_outcome != "loaded":
+        _fail(ERR_EXTERNAL, "GitHub API endpoint did not load")
+    html_outcome, html_text = _fetch(sources[1])
+    excerpts = [{"source": sources[0], "excerpt": _extract_relevant(api_text)}]
+    loaded_count = 1
+    failed_count = 1
+    if html_outcome == "loaded":
+        excerpts.append({"source": sources[1], "excerpt": _extract_relevant(html_text)})
+        loaded_count = 2
+        failed_count = 0
     prompt = (
         "You are judging whether one GitHub pull request was merged, "
         "from the source excerpts below. Answer with JSON only.\n"
@@ -530,15 +579,16 @@ def _judge_attestation(repo: str, pr_number: u256, sources: list) -> dict:
         "Repository: " + repo + "\n"
         "Pull request number: " + str(int(pr_number)) + "\n"
         "\n"
-        "The first source is the GitHub public API endpoint for this "
-        "pull request: it is authoritative for the merge facts. Read "
+        "The first source is the exact GitHub API endpoint for this "
+        "pull request (" + sources[0] + "): it is authoritative for "
+        "the merge facts. Read "
         '"merged" (a boolean), "merged_at" (an ISO timestamp string or '
         'null), and "user.login" (the PR author login) from it. The '
-        "other sources are the PR's public HTML page and any further "
-        "public page about the same PR: use them only to corroborate "
-        "the merge state, never to override the API endpoint. Each "
-        "excerpt below is a window cut around the merge-state keys, "
-        "not the whole page.\n"
+        "second source, when present, is the PR's public HTML page ("
+        + sources[1] + "): use it only to corroborate the merge "
+        "state, never to override the API endpoint. Each excerpt below "
+        "is a window cut around the merge-state keys, not the whole "
+        "page.\n"
         "\n"
         "Return ONLY a JSON object with exactly these fields:\n"
         '{"merged": true, '
@@ -556,7 +606,7 @@ def _judge_attestation(repo: str, pr_number: u256, sources: list) -> dict:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception:
         raise gl.vm.UserError("[LLM_ERROR] attestation model call failed")
-    return _validate_attestation(answer, len(loaded), int(failed))
+    return _validate_attestation(answer, loaded_count, failed_count)
 
 
 def _bounty_to_dict(bounty: Bounty) -> dict:
@@ -581,6 +631,9 @@ def _bounty_to_dict(bounty: Bounty) -> dict:
         "verified_by": bounty.verified_by.as_hex,
         "sources_loaded": bounty.sources_loaded,
         "sources_failed": bounty.sources_failed,
+        "attempts": bounty.attempts,
+        "has_observation": bounty.has_observation == u256(1),
+        "last_attempt_at": bounty.last_attempt_at,
         "found": True,
     }
 
@@ -589,11 +642,13 @@ class GitHubContributionAttestation(gl.Contract):
     """Merged-PR bounties with consensus attestation.
 
     Sponsors lock a reward for one merged pull request in a public
-    repo. Consensus reads the GitHub API endpoint and the PR page and
-    settles the bounty: PAID when the PR is merged with a merge
-    timestamp by the expected author, NO_PAYOUT otherwise. Each bounty
-    settles exactly once; unspent rewards return to the sponsor on
-    cancel or expiry.
+    repo. Consensus reads the bound GitHub API endpoint and PR page
+    and settles the bounty: PAID when the PR is merged by the deadline
+    with a merge timestamp by the expected author, NO_PAYOUT on a
+    final negative reading in the grace window after the deadline.
+    Early negative readings only record an observation and stay
+    retryable; unspent rewards return to the sponsor on cancel or
+    expiry.
     """
 
     bounty_counter: u256
@@ -618,24 +673,26 @@ class GitHubContributionAttestation(gl.Contract):
     # anywhere in this contract: the comparison is field-by-field on the
     # validated verdict, so a difference in any one fact is a clean
     # disagreement. The validator also verifies the leader's complete
-    # result before agreeing: a boolean merged flag, a merge timestamp
-    # that is empty exactly when the PR is not merged, a non-empty
-    # author login, and loaded/failed counts consistent with the
-    # requested sources. The same check runs once more in
-    # request_attestation before the result is stored, so the stored
-    # record is verified as a whole.
-    def _attest_with_consensus(self, repo: str, pr_number: u256, sources: list) -> dict:
+    # result before agreeing: the API endpoint loaded, a boolean merged
+    # flag, a merge timestamp that is empty exactly when the PR is not
+    # merged, a non-empty author login, and loaded/failed counts
+    # consistent with the two bound sources. The same check runs once
+    # more in request_attestation before the result is stored, so the
+    # stored record is verified as a whole.
+    def _attest_with_consensus(self, repo: str, pr_number: u256) -> dict:
+        bound_sources = _bound_sources(repo, pr_number)
+
         def leader_fn() -> dict:
-            return _judge_attestation(repo, pr_number, sources)
+            return _judge_attestation(repo, pr_number)
 
         def validator_fn(leaders_res) -> bool:
             if not isinstance(leaders_res, gl.vm.Return):
                 return _leader_error_is_agreeable(
                     leaders_res,
-                    lambda: _judge_attestation(repo, pr_number, sources),
+                    lambda: _judge_attestation(repo, pr_number),
                 )
             try:
-                mine = _judge_attestation(repo, pr_number, sources)
+                mine = _judge_attestation(repo, pr_number)
             except Exception:
                 return False
             leader = leaders_res.calldata
@@ -643,10 +700,12 @@ class GitHubContributionAttestation(gl.Contract):
                 return False
             # Agreement is exact on the three facts that decide the
             # payout: merged, merged_at, and author_login. The source
-            # counts are validated, not compared: a source that flaps
-            # between the leader's fetch and the validator's must not
-            # by itself break consensus when the merge facts agree.
-            if not _verify_attestation_result(leader, sources):
+            # counts are validated, not compared: the HTML page
+            # flapping between the leader's fetch and the validator's
+            # must not by itself break consensus when the API facts
+            # agree. The API endpoint itself must have loaded on both
+            # sides, or the judge would have failed closed.
+            if not _verify_attestation_result(leader, bound_sources):
                 return False
             if mine["merged"] != leader.get("merged"):
                 return False
@@ -675,8 +734,9 @@ class GitHubContributionAttestation(gl.Contract):
         The caller is the sponsor. reward_gen is the reward in whole
         GEN (integer GEN only); the attached value must equal it
         exactly, so the contract never holds unaccounted dust. The
-        deadline must be in the future. Returns the new bounty id with
-        its locked reward in atto GEN.
+        contributor wallet is fixed here, and the deadline must be in
+        the future. Returns the new bounty id with its locked reward
+        in atto GEN.
         """
         # Coerce numeric arguments up front, before any arithmetic,
         # comparison, or storage (see _as_u256): Studio's write form
@@ -725,64 +785,85 @@ class GitHubContributionAttestation(gl.Contract):
             verified_by=Address(bytes(20)),
             sources_loaded=u256(0),
             sources_failed=u256(0),
+            attempts=u256(0),
+            has_observation=u256(0),
+            last_attempt_at=u256(0),
         )
         self.bounty_ids.append(bounty_id)
         return {"bounty_id": bounty_id, "status": BOUNTY_OPEN, "reward": reward, "locked": reward}
 
     @gl.public.write
-    def request_attestation(self, bounty_id: u256, sources: str) -> dict:
-        """Run validator consensus on one bounty and settle it.
+    def request_attestation(self, bounty_id: u256) -> dict:
+        """Run validator consensus on one bounty and settle it, or
+        record an observation.
 
         Anyone may call this: the caller decides nothing, consensus
-        does. The bounty must be OPEN and the deadline must not have
-        passed yet — after the deadline the bounty must be expired
-        instead. The leader fetches the 2-3 sources (the GitHub API
-        endpoint for the PR must be among them) and extracts merged,
-        merged_at, and author_login; the validator re-runs the same
-        judgement and the round only finalizes when all three facts
-        match exactly. If consensus fails, the transaction does not
-        finalize and the bounty stays OPEN, so the attestation can be
-        retried.
+        does, and the caller supplies no URL — the sources are bound
+        to the bounty. The bounty must be OPEN and inside its
+        settlement window (before the deadline, or in the 7-day grace
+        window after it). The leader fetches the bound GitHub API
+        endpoint and PR page and extracts merged, merged_at, and
+        author_login; the validator re-runs the same judgement and the
+        round only finalizes when all three facts match exactly. If
+        the API endpoint does not load, or consensus fails, the
+        transaction does not finalize and the bounty stays OPEN, so
+        the attestation can be retried.
 
-        After consensus, settlement is deterministic: the reward pays
-        to the contributor only when the PR is merged, has a merge
-        timestamp, and its author is the expected login. Otherwise the
-        bounty is NO_PAYOUT, the observed facts and the reason ("not
-        merged" or "author mismatch") are recorded, and the funds stay
-        locked until the bounty expires.
+        After consensus, settlement is deterministic. The reward pays
+        to the contributor when the PR is merged, its merge timestamp
+        is at or before the deadline, and its author is the expected
+        login. A non-qualifying reading before the deadline only
+        records an observation (outcome OBSERVED) and the bounty stays
+        OPEN, so a later merge still pays; in the grace window it
+        settles finally as NO_PAYOUT with the reason recorded ("not
+        merged", "author mismatch", or "merged after deadline"), and
+        the funds stay locked until the bounty expires.
         """
         bounty_id = _as_u256(bounty_id, "bounty id")
         bounty = self._require_bounty(bounty_id)
         if bounty.status != BOUNTY_OPEN:
             raise gl.vm.UserError("[EXPECTED] bounty is not open")
-        if _now_seconds() >= bounty.deadline:
-            raise gl.vm.UserError("[EXPECTED] bounty deadline has passed; expire it instead")
-        parsed_sources = _parse_sources(sources, bounty.repo, bounty.pr_number)
+        now = _now_seconds()
+        if now >= bounty.deadline + u256(SETTLEMENT_GRACE_SECONDS):
+            raise gl.vm.UserError("[EXPECTED] bounty settlement window has closed; expire it instead")
         # Storage cannot be read inside a nondet block: copy first,
         # then hand the consensus round plain in-memory values.
         bounty_mem = gl.storage.copy_to_memory(bounty)
         repo = bounty_mem.repo
         pr_number = bounty_mem.pr_number
         expected_login = bounty_mem.author_login
-        result = self._attest_with_consensus(repo, pr_number, parsed_sources)
+        bound_sources = _bound_sources(repo, pr_number)
+        result = self._attest_with_consensus(repo, pr_number)
         # The record that gets stored must verify as a whole, even
         # though consensus already checked it.
-        if not _verify_attestation_result(result, parsed_sources):
+        if not _verify_attestation_result(result, bound_sources):
             _fail(ERR_EXPECTED, "consensus result failed attestation verification")
         merged = bool(result["merged"])
         merged_at = str(result["merged_at"])
         observed_login = str(result["author_login"])
+        merged_at_unix = _parse_iso8601_z(merged_at) if merged_at != "" else -1
+        if merged and merged_at != "" and merged_at_unix > int(bounty_mem.deadline):
+            reason = REASON_MERGED_AFTER_DEADLINE
+        elif not merged or merged_at == "":
+            reason = REASON_NOT_MERGED
+        elif observed_login != expected_login:
+            reason = REASON_AUTHOR_MISMATCH
+        else:
+            reason = ""
         bounty.observed_merged = u256(1) if merged else u256(0)
         bounty.observed_merged_at = merged_at
         bounty.observed_author_login = observed_login
-        bounty.sources = "\n".join(parsed_sources)
+        bounty.sources = "\n".join(bound_sources)
         bounty.verified_by = gl.message.sender_address
-        bounty.attested_at = _now_seconds()
         bounty.sources_loaded = u256(int(result["sources_loaded"]))
         bounty.sources_failed = u256(int(result["sources_failed"]))
-        if merged and merged_at != "" and observed_login == expected_login:
+        bounty.attempts = bounty.attempts + u256(1)
+        bounty.has_observation = u256(1)
+        bounty.last_attempt_at = now
+        if reason == "":
             bounty.status = BOUNTY_PAID
             bounty.settle_reason = ""
+            bounty.attested_at = now
             amount = bounty.locked
             bounty.locked = u256(0)
             self.total_paid = self.total_paid + amount
@@ -791,36 +872,55 @@ class GitHubContributionAttestation(gl.Contract):
             return {
                 "bounty_id": bounty_id,
                 "status": BOUNTY_PAID,
+                "outcome": BOUNTY_PAID,
                 "merged": merged,
                 "merged_at": merged_at,
                 "author_login": observed_login,
                 "paid": amount,
                 "reason": "",
+                "attempts": bounty.attempts,
             }
-        if not merged or merged_at == "":
-            bounty.settle_reason = REASON_NOT_MERGED
-        else:
-            bounty.settle_reason = REASON_AUTHOR_MISMATCH
+        bounty.settle_reason = reason
+        if now < bounty.deadline:
+            # Early negative reading: record the observation and stay
+            # OPEN, so a PR that merges later still pays.
+            self.bounties[bounty_id] = bounty
+            return {
+                "bounty_id": bounty_id,
+                "status": BOUNTY_OPEN,
+                "outcome": "OBSERVED",
+                "merged": merged,
+                "merged_at": merged_at,
+                "author_login": observed_login,
+                "paid": u256(0),
+                "reason": reason,
+                "attempts": bounty.attempts,
+            }
         bounty.status = BOUNTY_NO_PAYOUT
+        bounty.attested_at = now
         self.bounties[bounty_id] = bounty
         return {
             "bounty_id": bounty_id,
             "status": BOUNTY_NO_PAYOUT,
+            "outcome": BOUNTY_NO_PAYOUT,
             "merged": merged,
             "merged_at": merged_at,
             "author_login": observed_login,
             "paid": u256(0),
-            "reason": bounty.settle_reason,
+            "reason": reason,
+            "attempts": bounty.attempts,
         }
 
     @gl.public.write
     def cancel_bounty(self, bounty_id: u256) -> dict:
         """Cancel an open bounty and refund the locked reward.
 
-        Only the sponsor may call this, and only while the bounty is
-        OPEN. The locked reward goes back to the sponsor in one
-        transfer. A settled, cancelled, or expired bounty cannot be
-        cancelled again.
+        Only the sponsor may call this, only while the bounty is OPEN,
+        only before the deadline, and only before any attestation
+        observation exists — once the PR's state has been observed on
+        chain, the sponsor cannot pull the reward back. The locked
+        reward goes back to the sponsor in one transfer. A settled,
+        cancelled, or expired bounty cannot be cancelled again.
         """
         bounty_id = _as_u256(bounty_id, "bounty id")
         bounty = self._require_bounty(bounty_id)
@@ -828,6 +928,10 @@ class GitHubContributionAttestation(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] only the sponsor can cancel a bounty")
         if bounty.status != BOUNTY_OPEN:
             raise gl.vm.UserError("[EXPECTED] bounty is not open")
+        if bounty.attempts != u256(0):
+            raise gl.vm.UserError("[EXPECTED] bounty cannot be cancelled after an attestation observation")
+        if _now_seconds() >= bounty.deadline:
+            raise gl.vm.UserError("[EXPECTED] bounty cannot be cancelled after the deadline")
         refund = bounty.locked
         bounty.locked = u256(0)
         bounty.status = BOUNTY_CANCELLED
@@ -838,21 +942,20 @@ class GitHubContributionAttestation(gl.Contract):
 
     @gl.public.write
     def expire_bounty(self, bounty_id: u256) -> dict:
-        """Expire a bounty after its deadline and refund the locked
-        reward.
+        """Expire a bounty after its settlement window and refund the
+        locked reward.
 
-        Anyone may call this, and only after the deadline has passed,
-        while the bounty is OPEN or NO_PAYOUT. The locked reward goes
-        back to the sponsor in one transfer. A NO_PAYOUT bounty cannot
-        be attested again, but its funds are not lost: they return to
-        the sponsor here. A PAID, CANCELLED, or already EXPIRED bounty
-        cannot expire.
+        Anyone may call this, only once the deadline and its 7-day
+        grace window have both passed, while the bounty is OPEN or
+        NO_PAYOUT. The locked reward goes back to the sponsor in one
+        transfer. A PAID, CANCELLED, or already EXPIRED bounty cannot
+        expire.
         """
         bounty_id = _as_u256(bounty_id, "bounty id")
         bounty = self._require_bounty(bounty_id)
         if bounty.status != BOUNTY_OPEN and bounty.status != BOUNTY_NO_PAYOUT:
             raise gl.vm.UserError("[EXPECTED] bounty cannot expire")
-        if _now_seconds() < bounty.deadline:
+        if _now_seconds() < bounty.deadline + u256(SETTLEMENT_GRACE_SECONDS):
             raise gl.vm.UserError("[EXPECTED] bounty has not expired yet")
         refund = bounty.locked
         bounty.locked = u256(0)
